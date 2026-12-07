@@ -261,6 +261,25 @@ struct WallpaperDetailView: View {
                     .buttonStyle(.bordered)
                     .disabled(!appState.isWallpaperActive)
 
+                    if wallpaper.kind == .video {
+                        Button {
+                            Task { await appState.fitSelectedVideoToDisplay() }
+                        } label: {
+                            if appState.isFittingToDisplay {
+                                HStack(spacing: 6) {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text("\(Int(appState.fitToDisplayProgress * 100))%")
+                                }
+                            } else {
+                                Text(appState.t("library.fit_display"))
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(!appState.canFitSelectedVideoToDisplay)
+                        .help(appState.t("library.fit_display_help"))
+                    }
+
                     Spacer()
 
                     if wallpaper.isImported {
@@ -269,6 +288,14 @@ struct WallpaperDetailView: View {
                         }
                         .buttonStyle(.bordered)
                     }
+                }
+
+                if appState.isFittingToDisplay {
+                    ProgressView(value: appState.fitToDisplayProgress)
+                        .progressViewStyle(.linear)
+                    Text(appState.t("library.fit_display_working", appState.displayResolutionDescription))
+                        .font(.custom("Avenir", size: 12))
+                        .foregroundStyle(Brand.muted)
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
@@ -351,13 +378,16 @@ struct DiscoverView: View {
                         .textFieldStyle(.roundedBorder)
                         .onSubmit { runSearch() }
 
-                    Picker(appState.t("discover.quality"), selection: $appState.pixabayQuality) {
+                    Picker(appState.t("discover.quality"), selection: Binding(
+                        get: { appState.pixabayQuality },
+                        set: { appState.updatePixabayQuality($0) }
+                    )) {
                         ForEach(PixabayQuality.allCases) { quality in
                             Text(quality.title(language: appState.preferredLanguage)).tag(quality)
                         }
                     }
                     .labelsHidden()
-                    .frame(width: 120)
+                    .frame(width: 140)
 
                     Button(appState.t("discover.search")) { runSearch() }
                         .buttonStyle(.borderedProminent)
@@ -506,11 +536,17 @@ struct SettingsDetailView: View {
                     get: { appState.pixabayApiKey },
                     set: { appState.updatePixabayApiKey($0) }
                 ))
-                Picker(appState.t("settings.download_quality"), selection: $appState.pixabayQuality) {
+                Picker(appState.t("settings.download_quality"), selection: Binding(
+                    get: { appState.pixabayQuality },
+                    set: { appState.updatePixabayQuality($0) }
+                )) {
                     ForEach(PixabayQuality.allCases) { quality in
                         Text(quality.title(language: appState.preferredLanguage)).tag(quality)
                     }
                 }
+                Text(appState.t("settings.download_quality_footer"))
+                    .font(.custom("Avenir", size: 12))
+                    .foregroundStyle(Brand.muted)
                 if let url = URL(string: "https://pixabay.com/api/docs/") {
                     Link(appState.t("settings.pixabay_docs"), destination: url)
                 }
@@ -522,6 +558,7 @@ struct SettingsDetailView: View {
 
             Section {
                 LabeledContent(appState.t("settings.monitors"), value: appState.activeScreensDescription)
+                LabeledContent(appState.t("settings.resolution"), value: appState.displayResolutionDescription)
                 LabeledContent(
                     appState.t("settings.library"),
                     value: appState.t("settings.library_count", appState.wallpapers.count)

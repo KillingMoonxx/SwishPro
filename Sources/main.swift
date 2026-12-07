@@ -11,7 +11,8 @@ struct SwishProApp: App {
     }
 
     var body: some Scene {
-        WindowGroup(id: "main") {
+        // Single main window so Dock reopen / menu "Open Interface" never spawn duplicates.
+        Window("SwishPro", id: "main") {
             ContentView()
                 .environmentObject(appState)
                 .frame(minWidth: 1080, minHeight: 680)
@@ -22,6 +23,7 @@ struct SwishProApp: App {
                 }
         }
         .windowStyle(.titleBar)
+        .defaultSize(width: 1180, height: 740)
         .commands {
             CommandGroup(replacing: .appSettings) {
                 Button(appState.t("menu.settings")) {

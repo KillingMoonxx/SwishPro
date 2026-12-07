@@ -31,6 +31,7 @@ mkdir -p "$RAW_DIR"
   -framework AppKit \
   -framework CoreText \
   -framework AVFoundation \
+  -framework CoreImage \
   -framework WebKit \
   -framework ServiceManagement \
   -framework UniformTypeIdentifiers \

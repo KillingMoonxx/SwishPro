@@ -70,8 +70,14 @@ enum ShaderTemplates {
         const frameWindow = 1000 / maxFPS;
 
         function resize() {
-          w = canvas.width = window.innerWidth;
-          h = canvas.height = window.innerHeight;
+          const dpr = window.devicePixelRatio || 1;
+          w = window.innerWidth;
+          h = window.innerHeight;
+          canvas.style.width = w + 'px';
+          canvas.style.height = h + 'px';
+          canvas.width = Math.max(1, Math.floor(w * dpr));
+          canvas.height = Math.max(1, Math.floor(h * dpr));
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         }
         window.addEventListener('resize', resize);
         resize();

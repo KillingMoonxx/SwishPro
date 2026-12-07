@@ -35,6 +35,7 @@ enum SidebarDestination: String, CaseIterable, Identifiable, Hashable {
 }
 
 enum PixabayQuality: String, CaseIterable, Identifiable {
+    case auto
     case tiny
     case small
     case medium
@@ -44,11 +45,17 @@ enum PixabayQuality: String, CaseIterable, Identifiable {
 
     func title(language: AppLanguage) -> String {
         switch self {
+        case .auto: return L10n.t("quality.auto", language: language)
         case .tiny: return L10n.t("quality.low", language: language)
         case .small: return L10n.t("quality.medium", language: language)
         case .medium: return L10n.t("quality.high", language: language)
         case .large: return L10n.t("quality.max", language: language)
         }
+    }
+
+    /// Concrete ladder step used for downloads (resolves `.auto` from display pixels).
+    var resolved: PixabayQuality {
+        self == .auto ? DisplayMetrics.recommendedPixabayQuality : self
     }
 }
 
@@ -71,8 +78,10 @@ final class AppState: ObservableObject {
     @Published var pixabayLoading = false
     @Published var importingPixabayID: Int?
     @Published var pixabayErrorMessage: String?
-    @Published var pixabayQuality: PixabayQuality = .medium
+    @Published var pixabayQuality: PixabayQuality
     @Published var preferredLanguage: AppLanguage
+    @Published var isFittingToDisplay = false
+    @Published var fitToDisplayProgress: Double = 0
 
     private let settingsStore = SettingsStore()
     private let mediaLibrary = MediaLibrary()
@@ -86,7 +95,17 @@ final class AppState: ObservableObject {
         self.launchAtLoginEnabled = settingsStore.launchAtLoginEnabled
         self.ecoModeEnabled = settingsStore.ecoModeEnabled
         self.pixabayApiKey = settingsStore.pixabayApiKey
+        self.pixabayQuality = settingsStore.pixabayQuality
         self.preferredLanguage = settingsStore.preferredLanguage
+    }
+
+    var displayResolutionDescription: String {
+        DisplayMetrics.resolutionSummary
+    }
+
+    func updatePixabayQuality(_ quality: PixabayQuality) {
+        pixabayQuality = quality
+        settingsStore.pixabayQuality = quality
     }
 
     func t(_ key: String, _ args: CVarArg...) -> String {
@@ -182,6 +201,91 @@ final class AppState: ObservableObject {
         flashStatus(t("status.applied_monitors", NSScreen.screens.count))
     }
 
+    var canFitSelectedVideoToDisplay: Bool {
+        guard !isFittingToDisplay,
+              let selected = selectedWallpaper,
+              selected.kind == .video,
+              selected.sourceURL != nil else {
+            return false
+        }
+        return true
+    }
+
+    /// Upscales the selected video to the sharpest connected display's native pixel size.
+    func fitSelectedVideoToDisplay() async {
+        guard let selected = selectedWallpaper,
+              selected.kind == .video,
+              let sourceURL = selected.sourceURL else {
+            flashStatus(t("status.select_wallpaper"))
+            return
+        }
+
+        isFittingToDisplay = true
+        fitToDisplayProgress = 0
+        defer {
+            isFittingToDisplay = false
+            fitToDisplayProgress = 0
+        }
+
+        let target = DisplayMetrics.maxPixelSize
+        let tempURL = mediaLibrary.makeTemporaryExportURL()
+
+        do {
+            let needsUpscale = try await VideoFitUpscaler.needsUpscale(
+                sourceURL: sourceURL,
+                targetPixelSize: target
+            )
+            if !needsUpscale {
+                flashStatus(t("status.fit_already"))
+                return
+            }
+
+            flashStatus(t("status.fit_working"))
+            let progressBox = FitProgressBox { [weak self] value in
+                self?.fitToDisplayProgress = value
+            }
+            let result = try await VideoFitUpscaler.fitToDisplay(
+                sourceURL: sourceURL,
+                targetPixelSize: target,
+                destinationURL: tempURL,
+                progressHandler: { progress in
+                    progressBox.publish(progress)
+                }
+            )
+
+            let width = Int(result.outputSize.width.rounded())
+            let height = Int(result.outputSize.height.rounded())
+            let baseName = selected.name
+                .replacingOccurrences(of: #"\s+\d+x\d+$"#, with: "", options: .regularExpression)
+            let displayName = "\(baseName) \(width)x\(height)"
+
+            guard let imported = mediaLibrary.importRenderedVideo(
+                from: result.outputURL,
+                displayName: displayName
+            ) else {
+                flashStatus(t("status.fit_failed"))
+                return
+            }
+
+            try? FileManager.default.removeItem(at: tempURL)
+            wallpapers.append(imported)
+            selectedWallpaperID = imported.id
+            selectedDestination = .library
+            flashStatus(t("status.fit_done", width, height))
+        } catch let error as VideoFitUpscaler.FitError {
+            try? FileManager.default.removeItem(at: tempURL)
+            switch error {
+            case .alreadyFits:
+                flashStatus(t("status.fit_already"))
+            default:
+                flashStatus(error.localizedDescription)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: tempURL)
+            flashStatus(error.localizedDescription)
+        }
+    }
+
     func stopWallpaper() {
         wallpaperEngine.stop()
         isWallpaperActive = false
@@ -240,7 +344,7 @@ final class AppState: ObservableObject {
         importingPixabayID = hit.id
         pixabayErrorMessage = nil
         do {
-            let localTemp = try await pixabayService.downloadVideo(from: hit, quality: pixabayQuality)
+            let localTemp = try await pixabayService.downloadVideo(from: hit, quality: pixabayQuality.resolved)
             let imported = mediaLibrary.importVideoFiles(from: [localTemp])
             if imported.isEmpty {
                 pixabayErrorMessage = t("status.pixabay_import_failed")
@@ -275,6 +379,21 @@ final class AppState: ObservableObject {
             if !Task.isCancelled {
                 statusMessage = nil
             }
+        }
+    }
+}
+
+/// Bridges export progress callbacks onto the main actor without capturing `AppState` directly.
+private final class FitProgressBox: @unchecked Sendable {
+    private let handler: @MainActor (Double) -> Void
+
+    init(handler: @escaping @MainActor (Double) -> Void) {
+        self.handler = handler
+    }
+
+    func publish(_ value: Double) {
+        Task { @MainActor in
+            handler(value)
         }
     }
 }

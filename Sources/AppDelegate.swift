@@ -7,12 +7,13 @@ enum SwishWindowActions {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
     private weak var appState: AppState?
     private var cancellables = Set<AnyCancellable>()
-    private var eventMonitor: Any?
+    /// Prevents the status-item click that dismissed the popover from immediately reopening it.
+    private var suppressPopoverReopen = false
 
     func attach(appState: AppState) {
         self.appState = appState
@@ -101,7 +102,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func togglePopover(_ sender: Any?) {
-        if popover?.isShown == true {
+        if suppressPopoverReopen {
+            suppressPopoverReopen = false
+            return
+        }
+
+        if let popover, popover.isShown {
             closePopover()
         } else {
             showPopover()
@@ -110,6 +116,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showPopover() {
         guard let appState, let button = statusItem?.button else { return }
+
+        // Ensure we never stack two popovers if a previous close was still animating.
+        if let existing = popover {
+            existing.delegate = nil
+            existing.performClose(nil)
+            popover = nil
+        }
 
         let cpu = CPUMonitor.currentProcessUsagePercent()
         let root = StatusPopoverView(
@@ -123,6 +136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.appState?.stopWallpaper()
                 self?.closePopover()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    self?.suppressPopoverReopen = false
                     self?.showPopover()
                 }
             },
@@ -137,42 +151,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.contentSize = NSSize(width: 240, height: 210)
         popover.behavior = .transient
         popover.animates = true
+        popover.delegate = self
         popover.contentViewController = hosting
         self.popover = popover
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-
-        eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            self?.closePopover()
-        }
     }
 
     private func closePopover() {
-        popover?.performClose(nil)
+        guard let popover else { return }
+        popover.performClose(nil)
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        popover?.delegate = nil
         popover = nil
-        if let eventMonitor {
-            NSEvent.removeMonitor(eventMonitor)
-            self.eventMonitor = nil
+        // Same status-item click that dismissed a transient popover also fires the button
+        // action; suppress that reopen so the panel stays closed.
+        suppressPopoverReopen = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            self?.suppressPopoverReopen = false
         }
     }
 
     func showMainWindow() {
         NSApp.activate(ignoringOtherApps: true)
 
-        let visibleWindows = NSApp.windows.filter {
-            $0.isVisible || $0.isMiniaturized
-        }
+        let uiWindows = NSApp.windows.filter { Self.isMainUIWindow($0) }
+        let visibleUIWindows = uiWindows.filter { $0.isVisible || $0.isMiniaturized }
 
-        if visibleWindows.isEmpty {
+        if visibleUIWindows.isEmpty {
             SwishWindowActions.openMainWindow?()
         }
 
-        for window in NSApp.windows {
-            if window.isMiniaturized {
-                window.deminiaturize(nil)
-            }
-            if window.canBecomeKey || window.canBecomeMain {
+        let bringForward = {
+            for window in NSApp.windows where Self.isMainUIWindow(window) {
+                if window.isMiniaturized {
+                    window.deminiaturize(nil)
+                }
                 window.makeKeyAndOrderFront(nil)
             }
         }
+
+        bringForward()
+        // openWindow may create the scene asynchronously after the wallpaper windows
+        // already made NSApp.windows non-empty — retry once on the next run loop turn.
+        if visibleUIWindows.isEmpty {
+            DispatchQueue.main.async {
+                bringForward()
+            }
+        }
+    }
+
+    private static func isMainUIWindow(_ window: NSWindow) -> Bool {
+        if window.identifier?.rawValue == WallpaperEngine.windowIdentifier {
+            return false
+        }
+        // Desktop-level wallpaper surfaces must never count as the app UI.
+        let desktopLevel = Int(CGWindowLevelForKey(.desktopWindow))
+        if window.level.rawValue <= desktopLevel {
+            return false
+        }
+        return window.canBecomeKey || window.canBecomeMain
     }
 }

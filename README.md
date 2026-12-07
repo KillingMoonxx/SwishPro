@@ -1,7 +1,11 @@
-SwishPro is an open source live wallpaper engine developed exclusively for MacOC, supporting both Silicon and Intel technology chips.
+SwishPro is an open source live wallpaper engine developed exclusively for macOS, supporting both Silicon and Intel technology chips.
 It allows you to both import your wallpapers/shaders and also it has built in pixabay integration, you just need to insert the free Api Key in the settings option.
 It started mainly as a small project, but with time i'd like to expand the library with user created content.
 Let me know if you like it!
+
+### V2
+
+With **V2** SwishPro also includes a **Fit to display** upscaling function: videos below your Mac’s native pixel resolution can be Lanczos-upscaled and center-cropped to match the sharpest connected display, then saved as a new library item.
 
 ###########################
 ###########################
@@ -105,6 +109,15 @@ open dist/SwishPro.app
 3. The wallpaper runs behind desktop icons on every connected monitor
 4. Click **Stop** (window or menu bar) to remove it
 
+#### Fit to display (V2 upscaling)
+
+1. Select a **video** in **Library**
+2. Click **Fit to display** / **Adatta allo schermo**
+3. SwishPro detects your display’s native pixel size, upscales with Lanczos filtering, and saves a new library item (e.g. `Name 3024x1964`)
+4. Apply that new item for a sharper full-screen wallpaper
+
+Note: upscaling improves sharpness on Retina/UHD screens but cannot invent true native Ultra HD detail from a 1080p source.
+
 #### Import your own content
 
 - **Video…** — `.mp4`, `.mov`, `.m4v`, `.webm`
@@ -145,8 +158,10 @@ Settings → Language:
 ### Performance notes
 
 - **Eco mode** is on by default (lower video bitrate / lighter rendering)
-- Prefer Pixabay download quality **Low/Medium** on older Intel Macs
-- Multi-monitor: one wallpaper surface per display
+- Pixabay download quality defaults to **Auto (display)** and picks the best available variant for your screen
+- Prefer Pixabay download quality **Low/Medium** on older Intel Macs if Auto feels heavy
+- Multi-monitor: one wallpaper surface per display; screen changes re-layout wallpaper windows
+- **Fit to display** export can take a while on long videos (progress is shown in Library)
 
 ### Project layout
 

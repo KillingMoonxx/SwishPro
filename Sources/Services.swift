@@ -8,6 +8,7 @@ final class SettingsStore {
         static let ecoModeEnabled = "ecoModeEnabled"
         static let pixabayApiKey = "pixabayApiKey"
         static let preferredLanguage = "preferredLanguage"
+        static let pixabayQuality = "pixabayQuality"
     }
 
     private let defaults = UserDefaults.standard
@@ -30,6 +31,14 @@ final class SettingsStore {
     var pixabayApiKey: String {
         get { defaults.string(forKey: Keys.pixabayApiKey) ?? "" }
         set { defaults.set(newValue, forKey: Keys.pixabayApiKey) }
+    }
+
+    var pixabayQuality: PixabayQuality {
+        get {
+            let raw = defaults.string(forKey: Keys.pixabayQuality) ?? PixabayQuality.auto.rawValue
+            return PixabayQuality(rawValue: raw) ?? .auto
+        }
+        set { defaults.set(newValue.rawValue, forKey: Keys.pixabayQuality) }
     }
 
     var preferredLanguage: AppLanguage {
@@ -76,6 +85,32 @@ final class MediaLibrary {
         }
     }
 
+    /// Moves an already-rendered video into the library with a display-friendly name.
+    func importRenderedVideo(from url: URL, displayName: String) -> WallpaperItem? {
+        let safeBase = displayName
+            .replacingOccurrences(of: "/", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let fileName = (safeBase.isEmpty ? "wallpaper" : safeBase) + ".mp4"
+        guard let destination = copyIntoLibrary(
+            url: url,
+            subfolder: "Videos",
+            preferredFileName: fileName
+        ) else {
+            return nil
+        }
+        return WallpaperItem(
+            name: destination.deletingPathExtension().lastPathComponent,
+            kind: .video,
+            sourceURL: destination,
+            isImported: true
+        )
+    }
+
+    func makeTemporaryExportURL(prefix: String = "swishpro-fit") -> URL {
+        let name = "\(prefix)-\(UUID().uuidString).mp4"
+        return FileManager.default.temporaryDirectory.appendingPathComponent(name)
+    }
+
     func importShaderFiles(from urls: [URL]) -> [WallpaperItem] {
         urls.compactMap { url in
             let ext = url.pathExtension.lowercased()
@@ -92,16 +127,28 @@ final class MediaLibrary {
         }
     }
 
-    private func copyIntoLibrary(url: URL, subfolder: String) -> URL? {
+    private func copyIntoLibrary(
+        url: URL,
+        subfolder: String,
+        preferredFileName: String? = nil
+    ) -> URL? {
         guard let baseLibrary = try? applicationSupportDirectory() else { return nil }
         let targetFolder = baseLibrary.appendingPathComponent(subfolder, isDirectory: true)
         do {
             try fileManager.createDirectory(at: targetFolder, withIntermediateDirectories: true)
-            let destination = targetFolder.appendingPathComponent(url.lastPathComponent)
+            let fileName = preferredFileName ?? url.lastPathComponent
+            let destination = targetFolder.appendingPathComponent(fileName)
             if fileManager.fileExists(atPath: destination.path) {
                 try fileManager.removeItem(at: destination)
             }
-            try fileManager.copyItem(at: url, to: destination)
+            if url.path == destination.path {
+                return destination
+            }
+            if fileManager.fileExists(atPath: url.path) {
+                try fileManager.copyItem(at: url, to: destination)
+            } else {
+                return nil
+            }
             return destination
         } catch {
             return nil
@@ -201,7 +248,8 @@ final class PixabayService {
     }
 
     func downloadVideo(from hit: PixabayVideoHit, quality: PixabayQuality) async throws -> URL {
-        guard let variant = preferredVariant(from: hit, quality: quality),
+        let resolvedQuality = quality == .auto ? DisplayMetrics.recommendedPixabayQuality : quality
+        guard let variant = preferredVariant(from: hit, quality: resolvedQuality),
               let sourceURL = URL(string: variant.url),
               variant.isDownloadable else {
             throw NSError(
@@ -224,7 +272,8 @@ final class PixabayService {
             )
         }
 
-        let safeName = "pixabay-\(hit.id)-\(quality.rawValue).mp4"
+        let label = quality == .auto ? "auto-\(resolvedQuality.rawValue)" : resolvedQuality.rawValue
+        let safeName = "pixabay-\(hit.id)-\(label).mp4"
         let destination = FileManager.default.temporaryDirectory.appendingPathComponent(safeName)
 
         if FileManager.default.fileExists(atPath: destination.path) {
@@ -235,14 +284,44 @@ final class PixabayService {
     }
 
     private func preferredVariant(from hit: PixabayVideoHit, quality: PixabayQuality) -> PixabayVideoHit.VideoVariant? {
+        let downloadable = [
+            hit.videos.large,
+            hit.videos.medium,
+            hit.videos.small,
+            hit.videos.tiny,
+        ].compactMap { $0 }.filter(\.isDownloadable)
+
+        guard !downloadable.isEmpty else { return nil }
+
+        // Match display pixels: prefer the smallest variant that still covers the screen,
+        // otherwise fall back to the largest available file.
+        if quality == .auto {
+            let target = DisplayMetrics.maxPixelSize
+            let covering = downloadable.filter { variant in
+                let width = CGFloat(variant.width ?? 0)
+                let height = CGFloat(variant.height ?? 0)
+                return width >= target.width * 0.85 || height >= target.height * 0.85
+            }
+            if let bestCovering = covering.min(by: { lhs, rhs in
+                (lhs.width ?? 0) * (lhs.height ?? 0) < (rhs.width ?? 0) * (rhs.height ?? 0)
+            }) {
+                return bestCovering
+            }
+            return downloadable.max(by: { lhs, rhs in
+                (lhs.width ?? 0) * (lhs.height ?? 0) < (rhs.width ?? 0) * (rhs.height ?? 0)
+            })
+        }
+
         let ordered: [PixabayVideoHit.VideoVariant?]
         switch quality {
+        case .auto:
+            ordered = [hit.videos.large, hit.videos.medium, hit.videos.small, hit.videos.tiny]
         case .tiny:
             ordered = [hit.videos.tiny, hit.videos.small, hit.videos.medium, hit.videos.large]
         case .small:
-            ordered = [hit.videos.small, hit.videos.tiny, hit.videos.medium, hit.videos.large]
+            ordered = [hit.videos.small, hit.videos.medium, hit.videos.large, hit.videos.tiny]
         case .medium:
-            ordered = [hit.videos.medium, hit.videos.small, hit.videos.large, hit.videos.tiny]
+            ordered = [hit.videos.medium, hit.videos.large, hit.videos.small, hit.videos.tiny]
         case .large:
             ordered = [hit.videos.large, hit.videos.medium, hit.videos.small, hit.videos.tiny]
         }
