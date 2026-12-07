@@ -1,0 +1,15 @@
+.DS_Store
+.build/
+Packages/
+*.xcodeproj
+xcuserdata/
+DerivedData/
+.swiftpm/
+.netrc
+.env
+.env.*
+dist/
+.hallmark/
+*.app
+*.dmg
+*.pkg
