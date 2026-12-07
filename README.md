@@ -113,8 +113,8 @@ open dist/SwishPro.app
 
 1. Select a **video** in **Library**
 2. Click **Fit to display** / **Adatta allo schermo**
-3. SwishPro detects your display’s native pixel size, upscales with Lanczos filtering, and saves a new library item (e.g. `Name 3024x1964`)
-4. Apply that new item for a sharper full-screen wallpaper
+3. SwishPro detects your display’s native pixel size, upscales with Lanczos filtering **while keeping the video’s original aspect ratio**, and saves a new library item (e.g. `Name 3492x1964`)
+4. Apply that new item for a sharper full-screen wallpaper (the player crops with aspect-fill; it does not stretch)
 
 Note: upscaling improves sharpness on Retina/UHD screens but cannot invent true native Ultra HD detail from a 1080p source.
 

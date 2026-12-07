@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreImage
 import CoreImage.CIFilterBuiltins
+import CoreVideo
 import Foundation
 
 enum VideoFitUpscaler {
@@ -44,129 +45,294 @@ enum VideoFitUpscaler {
         return CGSize(width: abs(rect.width), height: abs(rect.height))
     }
 
-    /// Returns true when the video must be scaled up to cover the display in pixels.
     static func needsUpscale(sourceURL: URL, targetPixelSize: CGSize) async throws -> Bool {
         let source = try await orientedPixelSize(of: sourceURL)
-        guard source.width > 1, source.height > 1 else { return true }
-        let coverScale = max(
-            targetPixelSize.width / source.width,
-            targetPixelSize.height / source.height
-        )
-        return coverScale > 1.05
+        return coverScale(source: source, target: targetPixelSize) > 1.05
     }
 
-    /// Upscales (Lanczos) and center-crops the video to exactly cover `targetPixelSize`.
+    /// Upscales with Lanczos, keeping the source aspect ratio.
+    /// Uses AVAssetReader/Writer frame-by-frame (avoids AVVideoComposition CI smear bugs).
     static func fitToDisplay(
         sourceURL: URL,
         targetPixelSize: CGSize,
         destinationURL: URL,
         progressHandler: (@Sendable (Double) -> Void)? = nil
     ) async throws -> FitResult {
-        let target = evenSize(targetPixelSize)
         let sourceSize = try await orientedPixelSize(of: sourceURL)
-
         guard sourceSize.width > 1, sourceSize.height > 1 else {
             throw FitError.noVideoTrack
         }
 
-        let coverScale = max(target.width / sourceSize.width, target.height / sourceSize.height)
-        if coverScale <= 1.05 {
+        let scaleFactor = coverScale(source: sourceSize, target: targetPixelSize)
+        if scaleFactor <= 1.05 {
             throw FitError.alreadyFits
         }
 
+        let outputSize = evenSize(
+            CGSize(
+                width: sourceSize.width * scaleFactor,
+                height: sourceSize.height * scaleFactor
+            )
+        )
+
+        try await exportFrameByFrame(
+            sourceURL: sourceURL,
+            outputSize: outputSize,
+            destinationURL: destinationURL,
+            progressHandler: progressHandler
+        )
+
+        return FitResult(outputURL: destinationURL, outputSize: outputSize, sourceSize: sourceSize)
+    }
+
+    private static func exportFrameByFrame(
+        sourceURL: URL,
+        outputSize: CGSize,
+        destinationURL: URL,
+        progressHandler: (@Sendable (Double) -> Void)?
+    ) async throws {
         let asset = AVURLAsset(url: sourceURL)
-        let frameDuration = try await preferredFrameDuration(for: asset)
-
-        let composition = AVMutableVideoComposition(asset: asset) { request in
-            let input = request.sourceImage.clampedToExtent()
-            let extent = input.extent
-            guard extent.width > 1, extent.height > 1 else {
-                request.finish(with: input, context: nil)
-                return
-            }
-
-            let scale = max(target.width / extent.width, target.height / extent.height)
-            let lanczos = CIFilter.lanczosScaleTransform()
-            lanczos.inputImage = input
-            lanczos.scale = Float(scale)
-            lanczos.aspectRatio = 1
-
-            guard let scaled = lanczos.outputImage else {
-                request.finish(with: input, context: nil)
-                return
-            }
-
-            let scaledExtent = scaled.extent
-            let originX = scaledExtent.midX - target.width / 2
-            let originY = scaledExtent.midY - target.height / 2
-            let crop = CGRect(x: originX, y: originY, width: target.width, height: target.height)
-            let cropped = scaled
-                .cropped(to: crop)
-                .transformed(by: CGAffineTransform(translationX: -crop.origin.x, y: -crop.origin.y))
-
-            request.finish(with: cropped, context: nil)
+        guard let videoTrack = try await asset.loadTracks(withMediaType: .video).first else {
+            throw FitError.noVideoTrack
         }
-        composition.renderSize = target
-        composition.frameDuration = frameDuration
-        if #available(macOS 13.0, *) {
-            composition.renderScale = 1.0
-        }
+
+        let duration = try await asset.load(.duration)
+        let preferredTransform = try await videoTrack.load(.preferredTransform)
+        let nominalRate = try await videoTrack.load(.nominalFrameRate)
 
         if FileManager.default.fileExists(atPath: destinationURL.path) {
             try FileManager.default.removeItem(at: destinationURL)
         }
 
-        guard let export = AVAssetExportSession(
-            asset: asset,
-            presetName: AVAssetExportPresetHighestQuality
-        ) else {
-            throw FitError.exportSessionUnavailable
+        let reader = try AVAssetReader(asset: asset)
+        let readerOutput = AVAssetReaderTrackOutput(
+            track: videoTrack,
+            outputSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
+            ]
+        )
+        readerOutput.alwaysCopiesSampleData = false
+        guard reader.canAdd(readerOutput) else { throw FitError.exportSessionUnavailable }
+        reader.add(readerOutput)
+
+        let writer = try AVAssetWriter(outputURL: destinationURL, fileType: .mp4)
+        let outW = Int(outputSize.width)
+        let outH = Int(outputSize.height)
+        let bitrate = max(12_000_000, outW * outH * 6)
+
+        let writerInput = AVAssetWriterInput(
+            mediaType: .video,
+            outputSettings: [
+                AVVideoCodecKey: AVVideoCodecType.h264,
+                AVVideoWidthKey: outW,
+                AVVideoHeightKey: outH,
+                AVVideoCompressionPropertiesKey: [
+                    AVVideoAverageBitRateKey: bitrate,
+                    AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+                    AVVideoExpectedSourceFrameRateKey: max(1, Int(nominalRate.rounded())),
+                ] as [String: Any],
+            ]
+        )
+        writerInput.expectsMediaDataInRealTime = false
+        writerInput.transform = .identity
+
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: writerInput,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
+                kCVPixelBufferWidthKey as String: outW,
+                kCVPixelBufferHeightKey as String: outH,
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+            ]
+        )
+
+        guard writer.canAdd(writerInput) else { throw FitError.exportSessionUnavailable }
+        writer.add(writerInput)
+
+        guard reader.startReading() else {
+            throw FitError.exportFailed(reader.error?.localizedDescription ?? "Reader failed to start")
         }
-
-        export.videoComposition = composition
-        export.outputURL = destinationURL
-        export.outputFileType = .mp4
-        export.shouldOptimizeForNetworkUse = false
-
-        let progressTask = Task { @MainActor in
-            while !Task.isCancelled {
-                progressHandler?(Double(export.progress))
-                try? await Task.sleep(nanoseconds: 120_000_000)
-            }
+        guard writer.startWriting() else {
+            throw FitError.exportFailed(writer.error?.localizedDescription ?? "Writer failed to start")
         }
+        writer.startSession(atSourceTime: .zero)
 
-        defer { progressTask.cancel() }
+        let ciContext = CIContext(options: [
+            .cacheIntermediates: false,
+            .useSoftwareRenderer: false,
+        ])
+        let canvasRect = CGRect(origin: .zero, size: outputSize)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let queue = DispatchQueue(label: "com.swishpro.fit.export")
 
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            export.exportAsynchronously {
-                switch export.status {
-                case .completed:
-                    continuation.resume()
-                case .cancelled:
-                    continuation.resume(throwing: FitError.cancelled)
-                default:
-                    let message = export.error?.localizedDescription ?? "Unknown export error"
-                    continuation.resume(throwing: FitError.exportFailed(message))
+            final class ResumeOnce: @unchecked Sendable {
+                private let lock = NSLock()
+                private var resumed = false
+                let continuation: CheckedContinuation<Void, Error>
+
+                init(_ continuation: CheckedContinuation<Void, Error>) {
+                    self.continuation = continuation
+                }
+
+                func finish(_ result: Result<Void, Error>) {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    guard !resumed else { return }
+                    resumed = true
+                    switch result {
+                    case .success:
+                        continuation.resume()
+                    case .failure(let error):
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+
+            let gate = ResumeOnce(continuation)
+
+            writerInput.requestMediaDataWhenReady(on: queue) {
+                while writerInput.isReadyForMoreMediaData {
+                    if reader.status == .failed {
+                        writerInput.markAsFinished()
+                        writer.cancelWriting()
+                        gate.finish(.failure(
+                            FitError.exportFailed(reader.error?.localizedDescription ?? "Read failed")
+                        ))
+                        return
+                    }
+
+                    guard let sample = readerOutput.copyNextSampleBuffer() else {
+                        writerInput.markAsFinished()
+                        writer.finishWriting {
+                            if writer.status == .completed {
+                                progressHandler?(1)
+                                gate.finish(.success(()))
+                            } else {
+                                gate.finish(.failure(
+                                    FitError.exportFailed(writer.error?.localizedDescription ?? "Write failed")
+                                ))
+                            }
+                        }
+                        return
+                    }
+
+                    let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+                    guard let pixelBuffer = CMSampleBufferGetImageBuffer(sample) else { continue }
+
+                    guard let rendered = renderFrame(
+                        pixelBuffer: pixelBuffer,
+                        preferredTransform: preferredTransform,
+                        outputSize: outputSize,
+                        canvasRect: canvasRect,
+                        ciContext: ciContext,
+                        colorSpace: colorSpace,
+                        pixelBufferPool: adaptor.pixelBufferPool
+                    ) else {
+                        continue
+                    }
+
+                    if !adaptor.append(rendered, withPresentationTime: pts) {
+                        writerInput.markAsFinished()
+                        writer.cancelWriting()
+                        gate.finish(.failure(
+                            FitError.exportFailed(writer.error?.localizedDescription ?? "Append failed")
+                        ))
+                        return
+                    }
+
+                    if duration.seconds > 0 {
+                        progressHandler?(min(0.99, pts.seconds / duration.seconds))
+                    }
                 }
             }
         }
-
-        progressHandler?(1)
-        return FitResult(outputURL: destinationURL, outputSize: target, sourceSize: sourceSize)
     }
 
-    private static func preferredFrameDuration(for asset: AVAsset) async throws -> CMTime {
-        if let track = try await asset.loadTracks(withMediaType: .video).first {
-            let rates = try await track.load(.nominalFrameRate)
-            if rates > 1 {
-                return CMTime(value: 1, timescale: CMTimeScale(max(1, Int32(rates.rounded()))))
-            }
-            let minDuration = try await track.load(.minFrameDuration)
-            if minDuration.isValid && !minDuration.isIndefinite && minDuration.seconds > 0 {
-                return minDuration
-            }
+    private static func renderFrame(
+        pixelBuffer: CVPixelBuffer,
+        preferredTransform: CGAffineTransform,
+        outputSize: CGSize,
+        canvasRect: CGRect,
+        ciContext: CIContext,
+        colorSpace: CGColorSpace,
+        pixelBufferPool: CVPixelBufferPool?
+    ) -> CVPixelBuffer? {
+        var image = CIImage(cvPixelBuffer: pixelBuffer)
+
+        // Bake orientation into pixels so the writer uses identity transform.
+        if preferredTransform != .identity {
+            image = image.transformed(by: preferredTransform)
         }
-        return CMTime(value: 1, timescale: 30)
+        let orientedExtent = image.extent
+        if orientedExtent.origin != .zero {
+            image = image.transformed(
+                by: CGAffineTransform(
+                    translationX: -orientedExtent.origin.x,
+                    y: -orientedExtent.origin.y
+                )
+            )
+        }
+
+        let src = image.extent
+        guard src.width > 1, src.height > 1 else { return nil }
+
+        // Uniform scale only — preserve aspect ratio exactly.
+        let scale = min(outputSize.width / src.width, outputSize.height / src.height)
+        let lanczos = CIFilter.lanczosScaleTransform()
+        lanczos.inputImage = image
+        lanczos.scale = Float(scale)
+        lanczos.aspectRatio = 1
+        guard let scaled = lanczos.outputImage else { return nil }
+
+        let scaledExtent = scaled.extent
+        let translate = CGAffineTransform(
+            translationX: (outputSize.width - scaledExtent.width) * 0.5 - scaledExtent.origin.x,
+            y: (outputSize.height - scaledExtent.height) * 0.5 - scaledExtent.origin.y
+        )
+        let placed = scaled.transformed(by: translate)
+        let black = CIImage(color: CIColor(red: 0, green: 0, blue: 0, alpha: 1)).cropped(to: canvasRect)
+        let finalImage = placed.composited(over: black).cropped(to: canvasRect)
+
+        var output: CVPixelBuffer?
+        if let pool = pixelBufferPool {
+            CVPixelBufferPoolCreatePixelBuffer(nil, pool, &output)
+        }
+        if output == nil {
+            output = makePixelBuffer(width: Int(outputSize.width), height: Int(outputSize.height))
+        }
+        guard let outBuffer = output else { return nil }
+
+        ciContext.render(
+            finalImage,
+            to: outBuffer,
+            bounds: canvasRect,
+            colorSpace: colorSpace
+        )
+        return outBuffer
+    }
+
+    private static func makePixelBuffer(width: Int, height: Int) -> CVPixelBuffer? {
+        var buffer: CVPixelBuffer?
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferCGImageCompatibilityKey: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+            kCVPixelBufferMetalCompatibilityKey: true,
+        ]
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_32BGRA,
+            attrs as CFDictionary,
+            &buffer
+        )
+        return status == kCVReturnSuccess ? buffer : nil
+    }
+
+    private static func coverScale(source: CGSize, target: CGSize) -> CGFloat {
+        guard source.width > 1, source.height > 1 else { return 1 }
+        return max(target.width / source.width, target.height / source.height)
     }
 
     private static func evenSize(_ size: CGSize) -> CGSize {

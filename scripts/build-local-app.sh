@@ -32,6 +32,7 @@ mkdir -p "$RAW_DIR"
   -framework CoreText \
   -framework AVFoundation \
   -framework CoreImage \
+  -framework CoreVideo \
   -framework WebKit \
   -framework ServiceManagement \
   -framework UniformTypeIdentifiers \
